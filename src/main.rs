@@ -3185,13 +3185,13 @@ fn lock_detail(lock_path: &Path) -> IndexLockDetail {
 }
 
 fn lock_is_stale(detail: &IndexLockDetail) -> bool {
-    lock_is_stale_at(detail, unix_ms(), pid_alive)
+    lock_is_stale_at(detail, unix_ms(), probe_pid)
 }
 
 fn lock_is_stale_at(
     detail: &IndexLockDetail,
     now_ms: u128,
-    pid_alive: impl Fn(u32) -> bool,
+    probe_pid: impl Fn(u32) -> Option<bool>,
 ) -> bool {
     let Some(meta) = &detail.meta else {
         return detail
@@ -3200,21 +3200,28 @@ fn lock_is_stale_at(
     };
     meta.pid == std::process::id()
         || now_ms.saturating_sub(meta.started_at_ms) > INDEX_LOCK_STALE_MS
-        || !pid_alive(meta.pid)
+        || probe_pid(meta.pid) == Some(false)
 }
 
-fn pid_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
+/// None means that the OS could not establish whether the owner exists.
+#[cfg(unix)]
+fn probe_pid(pid: u32) -> Option<bool> {
+    use rustix::io::Errno;
+    use rustix::process::{Pid, test_kill_process};
+
+    let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+        return Some(false);
+    };
+    match test_kill_process(pid) {
+        Ok(()) | Err(Errno::PERM) => Some(true),
+        Err(Errno::SRCH) => Some(false),
+        Err(_) => None,
     }
-    let pid = pid.to_string();
-    Command::new("ps")
-        .arg("-p")
-        .arg(pid)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+}
+
+#[cfg(not(unix))]
+fn probe_pid(pid: u32) -> Option<bool> {
+    if pid == 0 { Some(false) } else { None }
 }
 
 fn lock_exists_message(detail: &IndexLockDetail) -> String {
@@ -4768,7 +4775,7 @@ mod tests {
     }
 
     #[test]
-    fn lock_staleness_distinguishes_live_pid_from_dead_pid() {
+    fn a_fresh_lock_is_stale_only_if_owner_is_proven_dead() {
         let now = 1_000_000;
         let foreign_pid = if std::process::id() == 42 { 43 } else { 42 };
         let detail = IndexLockDetail {
@@ -4778,8 +4785,9 @@ mod tests {
             }),
             file_age_ms: Some(1),
         };
-        assert!(!lock_is_stale_at(&detail, now, |_| true));
-        assert!(lock_is_stale_at(&detail, now, |_| false));
+        assert!(!lock_is_stale_at(&detail, now, |_| Some(true)));
+        assert!(!lock_is_stale_at(&detail, now, |_| None));
+        assert!(lock_is_stale_at(&detail, now, |_| Some(false)));
     }
 
     #[test]
@@ -4792,14 +4800,16 @@ mod tests {
             meta: None,
             file_age_ms: Some(UNPARSEABLE_LOCK_STALE_MS + 1),
         };
-        assert!(!lock_is_stale_at(&young, 0, |_| false));
-        assert!(lock_is_stale_at(&old, 0, |_| false));
+        assert!(!lock_is_stale_at(&young, 0, |_| None));
+        assert!(lock_is_stale_at(&old, 0, |_| None));
     }
 
     #[test]
-    fn pid_alive_uses_process_existence() {
-        assert!(pid_alive(std::process::id()));
-        assert!(!pid_alive(0));
+    #[cfg(unix)]
+    fn unix_probe_observes_the_current_process_and_rejects_invalid_pids() {
+        assert_eq!(probe_pid(std::process::id()), Some(true));
+        assert_eq!(probe_pid(0), Some(false));
+        assert_eq!(probe_pid(u32::MAX), Some(false));
     }
 
     #[test]
